@@ -5078,3 +5078,169 @@ func TestDB_Compact_ReturnsL0RetentionError(t *testing.T) {
 		t.Fatalf("compaction error=%v, want %v", err, failure)
 	}
 }
+
+// l1FaultClient deletes files for real and can fail the next L1 upload, either
+// losing the object or storing it and losing the response.
+type l1FaultClient struct {
+	*testReplicaClient
+	failL1  string // "", "lost" or "stored"
+	deleted []*ltx.FileInfo
+}
+
+func (c *l1FaultClient) WriteLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, r io.Reader) (*ltx.FileInfo, error) {
+	if level != 1 || c.failL1 == "" {
+		return c.testReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r)
+	}
+	mode := c.failL1
+	c.failL1 = ""
+	if mode == "lost" {
+		_, _ = io.CopyN(io.Discard, r, 64) // fail part way through the body
+		return nil, errors.New("upload interrupted")
+	}
+	if _, err := c.testReplicaClient.WriteLTXFile(ctx, level, minTXID, maxTXID, r); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("response lost")
+}
+
+func (c *l1FaultClient) DeleteLTXFiles(_ context.Context, infos []*ltx.FileInfo) error {
+	for _, info := range infos {
+		if err := os.Remove(filepath.Join(c.dir, fmt.Sprintf("l%d", info.Level), ltx.FormatFilename(info.MinTXID, info.MaxTXID))); err != nil {
+			return err
+		}
+	}
+	c.deleted = append(c.deleted, infos...)
+	return nil
+}
+
+// Ensures L0 retention, which trusts the cached L1 maximum, never deletes an
+// L0 file that is not covered by an L1 file really present in the replica:
+// across bounded compaction passes, failed L1 uploads, a local state reset and
+// a restart.
+func TestDB_L0Retention_CachedL1NeverAheadOfReplica(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "db")
+	client := &l1FaultClient{testReplicaClient: &testReplicaClient{dir: t.TempDir()}}
+
+	open := func() *DB {
+		db := NewDB(path)
+		db.MonitorInterval = 0
+		db.L0Retention = time.Nanosecond
+		db.CompactionMaxInputFiles = 2
+		db.Replica = NewReplicaWithClient(db, client)
+		db.Replica.MonitorEnabled = false
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	db := open()
+	defer func() { _ = db.Close(context.Background()) }()
+
+	sqldb, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	if _, err := sqldb.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(n int) {
+		t.Helper()
+		for range n {
+			if _, err := sqldb.Exec(`INSERT INTO t VALUES (1)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Replica.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// check sweeps, then compares the cache and all deletions to the replica.
+	check := func(step string) ltx.TXID {
+		t.Helper()
+		if err := db.EnforceL0RetentionByTime(ctx); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		itr, err := client.LTXFiles(ctx, 1, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l1 []*ltx.FileInfo
+		var realMax ltx.TXID
+		for itr.Next() {
+			l1 = append(l1, itr.Item())
+			realMax = max(realMax, itr.Item().MaxTXID)
+		}
+		cached, err := db.MaxLTXFileInfo(ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cached.MaxTXID > realMax {
+			t.Fatalf("%s: cached L1 max %s is ahead of the replica's %s", step, cached.MaxTXID, realMax)
+		}
+		for _, info := range client.deleted {
+			covered := false
+			for _, f := range l1 {
+				covered = covered || (f.MinTXID <= info.MinTXID && info.MaxTXID <= f.MaxTXID)
+			}
+			if !covered {
+				t.Fatalf("%s: deleted L0 %s-%s without L1 coverage", step, info.MinTXID, info.MaxTXID)
+			}
+		}
+		return realMax
+	}
+
+	write(6)
+	if got := check("before compaction"); got != 0 || len(client.deleted) != 0 {
+		t.Fatalf("L1 max=%s, deleted=%d; want nothing", got, len(client.deleted))
+	}
+
+	info, err := db.Compact(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.MaxTXID >= pos.TXID {
+		t.Fatalf("compaction was not bounded: L1 max %s, position %s", info.MaxTXID, pos.TXID)
+	}
+	if got := check("bounded compaction"); got != info.MaxTXID || len(client.deleted) == 0 {
+		t.Fatalf("L1 max=%s, deleted=%d; want %s and some", got, len(client.deleted), info.MaxTXID)
+	}
+
+	for _, mode := range []string{"lost", "stored"} {
+		client.failL1 = mode
+		if _, err := db.Compact(ctx, 1); err == nil {
+			t.Fatalf("%s: expected L1 upload error", mode)
+		}
+		check("L1 upload " + mode)
+		if _, err := db.Compact(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		check("L1 retry after " + mode)
+		write(3)
+	}
+
+	if err := db.ResetLocalState(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("local reset")
+
+	if err := db.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	db = open()
+	write(1)
+	check("restart")
+	if _, err := db.Compact(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	check("compaction after restart")
+}
