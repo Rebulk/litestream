@@ -4710,6 +4710,16 @@ func (c *retentionTestClient) LTXFiles(ctx context.Context, level int, seek ltx.
 	return itr, nil
 }
 
+// Listed L1 files only exist by name, so answer for them unless real files are used.
+func (c *retentionTestClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
+	c.Lock()
+	defer c.Unlock()
+	if c.useFiles {
+		return c.testReplicaClient.OpenLTXFile(ctx, level, minTXID, maxTXID, offset, size)
+	}
+	return io.NopCloser(strings.NewReader("x")), nil
+}
+
 func (c *retentionTestClient) DeleteLTXFiles(ctx context.Context, files []*ltx.FileInfo) error {
 	c.Lock()
 	defer c.Unlock()
@@ -5243,4 +5253,113 @@ func TestDB_L0Retention_CachedL1NeverAheadOfReplica(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("compaction after restart")
+}
+
+// Ensures nothing is deleted when the L1 file held in memory is no longer in
+// the replica, and that the next compaction writes it again.
+func TestDB_L0Retention_MissingL1File(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "db")
+	client := &l1FaultClient{testReplicaClient: &testReplicaClient{dir: t.TempDir()}}
+	db := NewDB(path)
+	db.MonitorInterval = 0
+	db.L0Retention = time.Hour // keep L0 until the test expires it
+	db.Replica = NewReplicaWithClient(db, client)
+	db.Replica.MonitorEnabled = false
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(context.Background()) }()
+
+	sqldb, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqldb.Close()
+	for _, stmt := range []string{`PRAGMA journal_mode=WAL`, `CREATE TABLE t (id INTEGER)`, `INSERT INTO t VALUES (1)`, `INSERT INTO t VALUES (2)`} {
+		if _, err := sqldb.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Replica.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	info, err := db.Compact(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(client.dir, "l1", ltx.FormatFilename(info.MinTXID, info.MaxTXID))); err != nil {
+		t.Fatal(err)
+	}
+
+	db.L0Retention = time.Nanosecond
+	if err := db.EnforceL0RetentionByTime(ctx); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("err=%v, want missing file", err)
+	}
+	if len(client.deleted) != 0 {
+		t.Fatalf("deleted %d L0 files whose L1 file is gone", len(client.deleted))
+	}
+	for txid := info.MinTXID; txid <= info.MaxTXID; txid++ {
+		if _, err := os.Stat(db.LTXPath(0, txid, txid)); err != nil {
+			t.Fatalf("local l0 file: %v", err)
+		}
+	}
+
+	again, err := db.Compact(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.MinTXID != info.MinTXID || again.MaxTXID != info.MaxTXID {
+		t.Fatalf("recompacted %s-%s, want %s-%s", again.MinTXID, again.MaxTXID, info.MinTXID, info.MaxTXID)
+	}
+	if len(client.deleted) == 0 {
+		t.Fatal("retention did not resume")
+	}
+}
+
+type blockingL1Client struct {
+	*testReplicaClient
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (c *blockingL1Client) LTXFiles(_ context.Context, level int, _ ltx.TXID, _ bool) (ltx.FileIterator, error) {
+	if level != 1 {
+		return ltx.NewFileInfoSliceIterator(nil), nil
+	}
+	close(c.started)
+	<-c.resume
+	return ltx.NewFileInfoSliceIterator([]*ltx.FileInfo{{Level: 1, MinTXID: 1, MaxTXID: 3}}), nil
+}
+
+// Ensures a slow L1 listing does not hold the cache lock, which syncs and
+// shutdown need, and does not replace a newer value saved meanwhile.
+func TestDB_L0Retention_ListsL1WithoutCacheLock(t *testing.T) {
+	db := NewDB(filepath.Join(t.TempDir(), "db"))
+	client := &blockingL1Client{testReplicaClient: &testReplicaClient{}, started: make(chan struct{}), resume: make(chan struct{})}
+	db.Replica = NewReplicaWithClient(db, client)
+
+	done := make(chan error, 1)
+	go func() { done <- db.EnforceL0RetentionByTime(t.Context()) }()
+	<-client.started
+
+	free := db.maxLTXFileInfos.TryLock()
+	if free {
+		db.maxLTXFileInfos.m[1] = &ltx.FileInfo{Level: 1, MinTXID: 4, MaxTXID: 5}
+		db.maxLTXFileInfos.Unlock()
+	}
+	close(client.resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !free {
+		t.Fatal("cache lock held while listing the replica")
+	}
+	if got, err := db.MaxLTXFileInfo(t.Context(), 1); err != nil || got.MaxTXID != 5 {
+		t.Fatalf("cached L1 max=%s err=%v, want 5", got.MaxTXID, err)
+	}
 }

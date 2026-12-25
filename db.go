@@ -3104,11 +3104,11 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	dbName := filepath.Base(db.Path())
 
 	// Determine the highest TXID that has been compacted into L1.
-	info, err := db.MaxLTXFileInfo(ctx, 1)
+	l1Info, err := db.maxL1FileInfo(ctx)
 	if err != nil {
 		return fmt.Errorf("fetch l1 files: %w", err)
 	}
-	maxL1TXID := info.MaxTXID
+	maxL1TXID := l1Info.MaxTXID
 	if maxL1TXID == 0 {
 		internal.L0RetentionGaugeVec.WithLabelValues(dbName, "eligible").Set(0)
 		internal.L0RetentionGaugeVec.WithLabelValues(dbName, "not_compacted").Set(0)
@@ -3202,6 +3202,12 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 		return nil
 	}
 
+	// The L1 maximum may come from memory. Make sure that file is still in the
+	// replica before deleting the L0 files it replaces.
+	if err := db.verifyL1File(ctx, l1Info); err != nil {
+		return err
+	}
+
 	for _, info := range deleted {
 		if err := db.deleteLocalLTXFile(0, info.MinTXID, info.MaxTXID); err != nil {
 			return fmt.Errorf("remove expired local l0 file %s: %w", ltx.FormatFilename(info.MinTXID, info.MaxTXID), err)
@@ -3217,6 +3223,50 @@ func (db *DB) enforceL0Retention(ctx context.Context, force bool) (err error) {
 	db.Logger.Info("l0 retention enforced", "deleted_count", len(deleted), "max_l1_txid", maxL1TXID)
 
 	return nil
+}
+
+// maxL1FileInfo returns the newest L1 file, from memory if known. Unlike
+// MaxLTXFileInfo it does not hold the cache lock while listing the replica, so
+// a slow listing cannot block a sync or a shutdown.
+func (db *DB) maxL1FileInfo(ctx context.Context) (ltx.FileInfo, error) {
+	db.maxLTXFileInfos.Lock()
+	cached, ok := db.maxLTXFileInfos.m[1]
+	db.maxLTXFileInfos.Unlock()
+	if ok {
+		return *cached, nil
+	}
+
+	info, err := db.Replica.MaxLTXFileInfo(ctx, 1)
+	if err != nil {
+		return ltx.FileInfo{}, err
+	}
+
+	db.maxLTXFileInfos.Lock()
+	defer db.maxLTXFileInfos.Unlock()
+
+	// A compaction may have finished while we were listing.
+	if cached, ok := db.maxLTXFileInfos.m[1]; ok && cached.MaxTXID >= info.MaxTXID {
+		return *cached, nil
+	}
+	db.maxLTXFileInfos.m[1] = &info
+	return info, nil
+}
+
+// verifyL1File returns an error unless the L1 file is in the replica. If it is
+// gone, it is also forgotten, so the next sweep or compaction lists L1 again.
+func (db *DB) verifyL1File(ctx context.Context, info ltx.FileInfo) error {
+	rc, err := db.Replica.Client.OpenLTXFile(ctx, 1, info.MinTXID, info.MaxTXID, 0, 1)
+	if err == nil {
+		return rc.Close()
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		db.maxLTXFileInfos.Lock()
+		if cached, ok := db.maxLTXFileInfos.m[1]; ok && cached.MaxTXID == info.MaxTXID {
+			delete(db.maxLTXFileInfos.m, 1)
+		}
+		db.maxLTXFileInfos.Unlock()
+	}
+	return fmt.Errorf("verify l1 file %s: %w", ltx.FormatFilename(info.MinTXID, info.MaxTXID), err)
 }
 
 // EnforceRetentionByTXID enforces retention so that any LTX files below
