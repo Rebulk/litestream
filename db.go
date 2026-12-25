@@ -227,6 +227,13 @@ type syncState struct {
 	// a checkpoint. This prevents issue #997 where PASSIVE checkpoints
 	// trigger a feedback loop because stale file size exceeds threshold.
 	lastSyncedWALOffset int64
+
+	// syncedSinceOpen is set after the first successful sync of this DB
+	// instance. Before that, a WAL restart seen by verify happened while no
+	// Litestream process was watching the WAL, so a surviving old-generation
+	// frame at the last synced offset proves nothing about the commits that
+	// generation held after it: they may have been checkpointed and dropped.
+	syncedSinceOpen bool
 }
 
 type syncExecutor struct {
@@ -916,6 +923,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.f = nil
 	db.opened = false
 	db.rtx = nil
+	db.syncState.syncedSinceOpen = false
 	db.mu.Unlock()
 
 	if sqlDB != nil {
@@ -1846,6 +1854,9 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 	if err != nil {
 		return info, fmt.Errorf("last page match: %w", err)
 	} else if !lastPageMatch {
+		// A snapshot must hold every frame not yet in the database file,
+		// including those before the stale offset.
+		info.offset = WALHeaderSize
 		info.reason = "last page does not exist in last ltx file, wal overwritten by another process"
 		return info, nil
 	}
@@ -1861,6 +1872,11 @@ func (db *DB) verifyWithExecutor(ctx context.Context, exec *syncExecutor) (info 
 
 		info.offset = WALHeaderSize
 		info.salt1, info.salt2 = salt1, salt2
+
+		if !exec.state.syncedSinceOpen {
+			info.reason = "wal restarted before first sync since open, snapshotting"
+			return info, nil
+		}
 
 		if detected, err := db.detectFullCheckpoint(ctx, [][2]uint32{{salt1, salt2}, {dec.Header().WALSalt1, dec.Header().WALSalt2}}); err != nil {
 			return info, fmt.Errorf("detect full checkpoint: %w", err)
@@ -1970,6 +1986,7 @@ type syncResult struct {
 }
 
 func (db *DB) applySyncResult(state *syncState, result syncResult) {
+	state.syncedSinceOpen = true
 	state.lastSyncedWALOffset = result.newWALSize
 	state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
@@ -2037,6 +2054,7 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 }
 
 func (exec *syncExecutor) applySyncResult(result syncResult) {
+	exec.state.syncedSinceOpen = true
 	exec.state.lastSyncedWALOffset = result.newWALSize
 	exec.state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
