@@ -3257,7 +3257,12 @@ func (db *DB) maxL1FileInfo(ctx context.Context) (ltx.FileInfo, error) {
 func (db *DB) verifyL1File(ctx context.Context, info ltx.FileInfo) error {
 	rc, err := db.Replica.Client.OpenLTXFile(ctx, 1, info.MinTXID, info.MaxTXID, 0, 1)
 	if err == nil {
-		return rc.Close()
+		// Some clients only report a missing file on the first read.
+		_, err = io.ReadFull(rc, make([]byte, 1))
+		_ = rc.Close()
+	}
+	if err == nil {
+		return nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		db.maxLTXFileInfos.Lock()

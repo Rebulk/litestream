@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -5362,4 +5363,39 @@ func TestDB_L0Retention_ListsL1WithoutCacheLock(t *testing.T) {
 	if got, err := db.MaxLTXFileInfo(t.Context(), 1); err != nil || got.MaxTXID != 5 {
 		t.Fatalf("cached L1 max=%s err=%v, want 5", got.MaxTXID, err)
 	}
+}
+
+// Ensures the L1 check needs a byte of the file, not just an open reader.
+func TestDB_L0Retention_VerifyL1ReadsFile(t *testing.T) {
+	for name, tt := range map[string]struct {
+		body    io.Reader
+		want    error
+		forgets bool
+	}{
+		"present": {strings.NewReader("x"), nil, false},
+		"empty":   {strings.NewReader(""), io.EOF, false},
+		"missing": {iotest.ErrReader(os.ErrNotExist), os.ErrNotExist, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := NewDB(filepath.Join(t.TempDir(), "db"))
+			db.Replica = NewReplicaWithClient(db, &readerClient{testReplicaClient: &testReplicaClient{}, body: tt.body})
+			info := ltx.FileInfo{Level: 1, MinTXID: 1, MaxTXID: 3}
+			db.maxLTXFileInfos.m[1] = &info
+			if err := db.verifyL1File(t.Context(), info); !errors.Is(err, tt.want) {
+				t.Fatalf("err=%v, want %v", err, tt.want)
+			}
+			if _, ok := db.maxLTXFileInfos.m[1]; ok == tt.forgets {
+				t.Fatalf("remembered=%v, want %v", ok, !tt.forgets)
+			}
+		})
+	}
+}
+
+type readerClient struct {
+	*testReplicaClient
+	body io.Reader
+}
+
+func (c *readerClient) OpenLTXFile(context.Context, int, ltx.TXID, ltx.TXID, int64, int64) (io.ReadCloser, error) {
+	return io.NopCloser(c.body), nil
 }
