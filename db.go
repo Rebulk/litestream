@@ -33,6 +33,7 @@ const (
 	DefaultMonitorInterval      = 1 * time.Second
 	DefaultCheckpointInterval   = 1 * time.Minute
 	DefaultBusyTimeout          = 1 * time.Second
+	DefaultConnMaxIdleTime      = 10 * time.Second
 	DefaultMinCheckpointPageN   = 1000
 	DefaultTruncatePageN        = 121359 // ~500MB with 4KB page size
 	DefaultMaxSyncWALBytes      = 64 << 20
@@ -44,6 +45,10 @@ const (
 	DefaultSyncBackoffMax = 5 * time.Minute  // Maximum backoff between retries
 	SyncErrorLogInterval  = 30 * time.Second // Rate-limit repeated error logging
 )
+
+// errReadLockLost means the read lock could not be taken again after a
+// checkpoint. It is never treated as an ordinary busy error.
+var errReadLockLost = errors.New("cannot reacquire read lock")
 
 // DB represents a managed instance of a SQLite database in the file system.
 //
@@ -69,7 +74,8 @@ type DB struct {
 	execSem   *semaphore.Weighted
 	path      string        // part to database
 	metaPath  string        // Path to the database metadata.
-	db        *sql.DB       // target database
+	db        *sql.DB       // target database: writes & checkpoints, closed when idle
+	lockDB    *sql.DB       // one connection to the target database, only for rtx
 	f         *os.File      // long-running db file descriptor
 	lockFile  *os.File      // per-database instance lock, see acquireInstanceLock
 	rtx       *sql.Tx       // long running read transaction
@@ -161,6 +167,10 @@ type DB struct {
 	// The timeout to wait for EBUSY from SQLite.
 	BusyTimeout time.Duration
 
+	// Time an unused connection to the target database stays open. Does not
+	// apply to the connection that holds the read lock.
+	ConnMaxIdleTime time.Duration
+
 	// Minimum time to retain L0 files after they have been compacted into L1.
 	L0Retention time.Duration
 
@@ -234,6 +244,15 @@ type syncState struct {
 	// frame at the last synced offset proves nothing about the commits that
 	// generation held after it: they may have been checkpointed and dropped.
 	syncedSinceOpen bool
+}
+
+// forgetWAL is called when the read lock was not held for a while. The WAL may
+// have been checkpointed and restarted unseen, with commits that were never
+// read, so the next verify continues only in a WAL that is still the same one
+// and takes a full snapshot otherwise.
+func (s *syncState) forgetWAL() {
+	s.syncedSinceOpen = false
+	s.syncedToWALEnd = false
 }
 
 type syncExecutor struct {
@@ -336,6 +355,7 @@ func NewDB(path string) *DB {
 		MonitorInterval:      DefaultMonitorInterval,
 		MaxSyncWALBytes:      DefaultMaxSyncWALBytes,
 		BusyTimeout:          DefaultBusyTimeout,
+		ConnMaxIdleTime:      DefaultConnMaxIdleTime,
 		L0Retention:          DefaultL0Retention,
 		RetentionEnabled:     true,
 		ShutdownSyncTimeout:  DefaultShutdownSyncTimeout,
@@ -918,8 +938,10 @@ func (db *DB) Close(ctx context.Context) (err error) {
 
 	db.mu.Lock()
 	sqlDB := db.db
+	lockDB := db.lockDB
 	f := db.f
 	db.db = nil
+	db.lockDB = nil
 	db.f = nil
 	db.opened = false
 	db.rtx = nil
@@ -928,6 +950,13 @@ func (db *DB) Close(ctx context.Context) (err error) {
 
 	if sqlDB != nil {
 		if e := sqlDB.Close(); e != nil && err == nil {
+			err = e
+		}
+	}
+
+	// Closed last: it is the connection that has PERSIST_WAL set.
+	if lockDB != nil {
+		if e := lockDB.Close(); e != nil && err == nil {
 			err = e
 		}
 	}
@@ -1061,10 +1090,13 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 	}
 }
 
-// setPersistWAL sets the PERSIST_WAL file control on the database connection.
+// setPersistWAL sets the PERSIST_WAL file control on the read lock connection.
 // This prevents SQLite from removing the WAL file when connections close.
+// Only the last connection to close can remove it, and that is this one.
 func (db *DB) setPersistWAL(ctx context.Context) error {
-	conn, err := db.db.Conn(ctx)
+	ctx = context.WithoutCancel(ctx) // see acquireReadLock
+
+	conn, err := db.lockDB.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("get connection: %w", err)
 	}
@@ -1093,6 +1125,12 @@ func (db *DB) init(ctx context.Context) (err error) {
 		return nil
 	}
 
+	// A sync that waited for Close to finish must not open the database again:
+	// nothing would release its read lock.
+	if err := db.ctx.Err(); err != nil {
+		return fmt.Errorf("db closed: %w", err)
+	}
+
 	// Exit if no database file exists.
 	fi, err := os.Stat(db.path)
 	if os.IsNotExist(err) {
@@ -1111,9 +1149,39 @@ func (db *DB) init(ctx context.Context) (err error) {
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(%d)&_pragma=wal_autocheckpoint(0)",
 		db.path, db.BusyTimeout.Milliseconds())
 
+	// Ensure database is closed if init fails.
+	// Initialization can retry on next sync.
+	defer func() {
+		if err != nil {
+			_ = db.releaseReadLock()
+			if db.db != nil {
+				db.db.Close()
+			}
+			if db.lockDB != nil {
+				db.lockDB.Close()
+			}
+			if db.f != nil {
+				db.f.Close()
+			}
+			db.db, db.lockDB, db.f = nil, nil, nil
+		}
+	}()
+
 	if db.db, err = sql.Open("sqlite", dsn); err != nil {
 		return err
 	}
+	// Every connection that runs a statement on a table keeps its own parsed
+	// copy of the whole schema (about 9 MB for a database with 684 tables and
+	// 1,164 triggers), so these do not stay open between checkpoints.
+	db.db.SetConnMaxIdleTime(db.ConnMaxIdleTime)
+
+	// The read lock has a connection of its own that never loads the schema
+	// and stays open until Close. While it is open, closing the others can
+	// neither checkpoint nor remove the WAL.
+	if db.lockDB, err = sql.Open("sqlite", dsn); err != nil {
+		return err
+	}
+	db.lockDB.SetMaxOpenConns(1)
 
 	// Set PERSIST_WAL to prevent WAL file removal when database connections close.
 	if err := db.setPersistWAL(ctx); err != nil {
@@ -1124,17 +1192,6 @@ func (db *DB) init(ctx context.Context) (err error) {
 	if db.f, err = os.Open(db.path); err != nil {
 		return fmt.Errorf("open db file descriptor: %w", err)
 	}
-
-	// Ensure database is closed if init fails.
-	// Initialization can retry on next sync.
-	defer func() {
-		if err != nil {
-			_ = db.releaseReadLock()
-			db.db.Close()
-			db.f.Close()
-			db.db, db.f = nil, nil
-		}
-	}()
 
 	// Enable WAL and ensure it is set. New mode should be returned on success:
 	// https://www.sqlite.org/pragma.html#pragma_journal_mode
@@ -1246,19 +1303,32 @@ func (db *DB) verifyHeadersMatch() error {
 */
 
 // acquireReadLock begins a read transaction on the database to prevent checkpointing.
+//
+// The transaction outlives the call, so it ignores the caller's cancellation:
+// database/sql rolls a transaction back when its context ends, and the read
+// lock would be gone while db.rtx is still set. It is not bound to db.ctx
+// either, because Close cancels that before its final sync. Only
+// releaseReadLock ends it.
 func (db *DB) acquireReadLock(ctx context.Context) error {
 	if db.rtx != nil {
 		return nil
 	}
+	ctx = context.WithoutCancel(ctx)
+
+	// database/sql may have replaced the connection since the last read lock.
+	if err := db.setPersistWAL(ctx); err != nil {
+		return fmt.Errorf("set PERSIST_WAL: %w", err)
+	}
 
 	// Start long running read-transaction to prevent checkpoints.
-	tx, err := db.db.BeginTx(ctx, nil)
+	tx, err := db.lockDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 
-	// Execute read query to obtain read lock.
-	if _, err := tx.ExecContext(ctx, `SELECT COUNT(1) FROM _litestream_seq;`); err != nil {
+	// Execute read query to obtain read lock. Reading a header field takes the
+	// same lock as reading a table, without loading the schema.
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version;`); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
@@ -1575,7 +1645,7 @@ func (db *DB) effectiveTruncatePageN() int {
 
 // isSQLiteBusyError returns true if the error is an SQLITE_BUSY error.
 func isSQLiteBusyError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, errReadLockLost) {
 		return false
 	}
 	// Check for "database is locked" or "SQLITE_BUSY" in error message
@@ -2009,6 +2079,14 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 		return nil, err
 	} else if db.db == nil {
 		return nil, nil
+	}
+
+	// A checkpoint may have failed to take the read lock again.
+	if db.rtx == nil {
+		if err := db.acquireReadLock(ctx); err != nil {
+			return nil, fmt.Errorf("%w: %w", errReadLockLost, err)
+		}
+		db.syncState.forgetWAL()
 	}
 
 	pos, err := db.Pos()
@@ -2575,6 +2653,13 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 			}
 		}()
 
+		// The checkpoint runs on a second connection while the barrier holds
+		// the write lock. Load that connection's schema before taking the lock,
+		// so that writers do not wait for it.
+		if _, err := db.db.ExecContext(ctx, `SELECT 1 FROM _litestream_lock LIMIT 0;`); err != nil {
+			return false, fmt.Errorf("load schema before checkpoint: %w", err)
+		}
+
 		if _, err := barrierTx.ExecContext(ctx, `INSERT INTO _litestream_lock (id) VALUES (1);`); err != nil {
 			return false, fmt.Errorf("_litestream_lock: %w", err)
 		}
@@ -2601,6 +2686,7 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		})
 	walFrameN, err := db.execCheckpoint(ctx, mode)
 	if err != nil {
+		exec.state.forgetWAL() // the read lock was released in between
 		return false, err
 	}
 
@@ -2726,11 +2812,16 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN int, e
 	}()
 
 	// Ensure the read lock has been removed before issuing a checkpoint.
-	// We defer the re-acquire to ensure it occurs even on an early return.
+	// We defer the re-acquire to ensure it occurs even on an early return. If
+	// it fails, the next sync tries again.
 	if err := db.releaseReadLock(); err != nil {
 		return 0, fmt.Errorf("release read lock: %w", err)
 	}
-	defer func() { _ = db.acquireReadLock(ctx) }()
+	defer func() {
+		if e := db.acquireReadLock(ctx); e != nil {
+			err = errors.Join(err, fmt.Errorf("%w: %w", errReadLockLost, e))
+		}
+	}()
 
 	// A non-forced checkpoint is issued as "PASSIVE". This will only checkpoint
 	// if there are not pending transactions. A forced checkpoint ("RESTART")
@@ -2745,11 +2836,6 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN int, e
 		return 0, err
 	}
 	db.Logger.Debug("checkpoint", "mode", mode, "result", fmt.Sprintf("%d,%d,%d", row[0], row[1], row[2]))
-
-	// Reacquire the read lock immediately after the checkpoint.
-	if err := db.acquireReadLock(ctx); err != nil {
-		return 0, fmt.Errorf("reacquire read lock: %w", err)
-	}
 
 	return row[1], nil
 }
