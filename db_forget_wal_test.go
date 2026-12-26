@@ -10,12 +10,19 @@ import (
 
 // logHook calls fn with every message the DB logs, on the goroutine that logs
 // it. It lets a test act at an exact point inside a sync or a checkpoint.
-type logHook struct{ fn func(msg string) }
+type logHook struct {
+	fn       func(msg string)
+	fullCopy bool // a message said that a sync copies the whole database
+}
 
 func (h *logHook) Enabled(context.Context, slog.Level) bool { return true }
 func (h *logHook) WithAttrs([]slog.Attr) slog.Handler       { return h }
 func (h *logHook) WithGroup(string) slog.Handler            { return h }
 func (h *logHook) Handle(_ context.Context, r slog.Record) error {
+	r.Attrs(func(a slog.Attr) bool {
+		h.fullCopy = h.fullCopy || a.Key == "snap" && a.Value.String() == "true"
+		return true
+	})
 	if h.fn != nil {
 		h.fn(r.Message)
 	}
@@ -23,7 +30,7 @@ func (h *logHook) Handle(_ context.Context, r slog.Record) error {
 }
 
 // once runs fn at the first message msg that the DB logs from now on.
-func once(db *DB, msg string, fn func()) {
+func once(db *DB, msg string, fn func()) *logHook {
 	h := &logHook{}
 	h.fn = func(m string) {
 		if m == msg {
@@ -32,6 +39,7 @@ func once(db *DB, msg string, fn func()) {
 		}
 	}
 	db.Logger = slog.New(h)
+	return h
 }
 
 // newForgetWALTest returns a synced DB with rows in t, and an application
@@ -114,24 +122,39 @@ func TestDB_ForgetWAL_OverwrittenAfterVerify(t *testing.T) {
 		exec(`INSERT INTO t VALUES (99999)`)
 		exec(`PRAGMA wal_checkpoint(PASSIVE)`)
 	}
-	run := func(t *testing.T, db *DB, exec func(string)) {
-		once(db, "sync", func() {
+	run := func(t *testing.T, db *DB, exec func(string), fullCopy bool) {
+		t.Helper()
+		h := once(db, "sync", func() {
 			for range 60 {
 				exec(otherRow)
 			}
 		})
 		requireSameRows(t, db)
+		if h.fn != nil {
+			t.Fatal("test setup: nothing was written during the sync")
+		} else if h.fullCopy != fullCopy {
+			t.Fatalf("full copy = %v, want %v", h.fullCopy, fullCopy)
+		}
 	}
 	t.Run("LockLost", func(t *testing.T) {
 		db, exec := newForgetWALTest(t)
 		loseReadLock(t, db)
 		unseen(exec)
-		run(t, db, exec)
+		run(t, db, exec, true)
 	})
 	t.Run("Reopened", func(t *testing.T) {
 		db, exec := newForgetWALTest(t)
 		reopen(t, db, func() { unseen(exec) })
-		run(t, db, exec)
+		run(t, db, exec, true)
+	})
+	// After a passive checkpoint the log is fully copied too, but every
+	// commit in it was read. This happens often and must stay cheap.
+	t.Run("AllReadNeedsNoFullCopy", func(t *testing.T) {
+		db, exec := newForgetWALTest(t)
+		if _, err := db.execCheckpoint(t.Context(), CheckpointModePassive); err != nil {
+			t.Fatal(err)
+		}
+		run(t, db, exec, false)
 	})
 }
 

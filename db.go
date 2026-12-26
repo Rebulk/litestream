@@ -2212,9 +2212,10 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		// If we cannot verify the previous frame
 		var pfmError *PrevFrameMismatchError
 		if rd, err = NewWALReaderWithOffset(ctx, walFile, info.offset, info.salt1, info.salt2, walReaderLogger); errors.As(err, &pfmError) {
-			// The WAL was restarted after verify looked at it.
-			db.Logger.Debug("prev frame mismatch, snapshotting", "err", pfmError.Err)
-			info.offset, info.snapshotting = WALHeaderSize, true
+			// The WAL was restarted after verify looked at it. That drops
+			// only commits that were read, unless the state was forgotten.
+			info.offset, info.snapshotting = WALHeaderSize, !exec.state.syncedSinceOpen
+			db.Logger.Debug("prev frame mismatch", "snap", info.snapshotting, "err", pfmError.Err)
 			if rd, err = NewWALReader(walFile, walReaderLogger); err != nil {
 				return result, fmt.Errorf("new wal reader, after reset")
 			}
