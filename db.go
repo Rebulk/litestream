@@ -255,6 +255,7 @@ type syncState struct {
 func (s *syncState) forgetWAL() {
 	s.syncedSinceOpen = false
 	s.syncedToWALEnd = false
+	s.lastSyncedWALOffset = 0
 }
 
 type syncExecutor struct {
@@ -1366,7 +1367,7 @@ func (db *DB) Sync(ctx context.Context) error {
 		result, err := db.syncOnce(ctx, db.MaxSyncWALBytes)
 		if err != nil {
 			return err
-		} else if !result.synced || !result.limited || result.syncedToWALEnd {
+		} else if !result.synced || !result.limited {
 			return nil
 		}
 	}
@@ -2208,6 +2209,11 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		if rd, err = NewWALReader(walFile, walReaderLogger); err != nil {
 			return result, fmt.Errorf("new wal reader: %w", err)
 		}
+		// There is no previous frame here, so only the salt tells.
+		if !info.snapshotting && !exec.state.syncedSinceOpen && (rd.salt1 != info.salt1 || rd.salt2 != info.salt2) {
+			info.snapshotting = true
+			db.Logger.Debug("wal header mismatch", "snap", true)
+		}
 	} else {
 		// If we cannot verify the previous frame
 		var pfmError *PrevFrameMismatchError
@@ -2647,7 +2653,9 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 
 	var barrierTx *sql.Tx
 	if mode == CheckpointModePassive {
-		barrierTx, err = db.db.BeginTx(ctx, nil)
+		// Not bound to ctx: a caller that gives up, as Close does with the
+		// monitor, must not end it while the read lock is released.
+		barrierTx, err = db.db.BeginTx(context.WithoutCancel(ctx), nil)
 		if err != nil {
 			return false, fmt.Errorf("begin passive checkpoint barrier: %w", err)
 		}
@@ -2694,21 +2702,21 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		return false, err
 	}
 	// Only a passive checkpoint holds the write lock while the read lock is
-	// released. In the other modes a commit may have landed unseen, which is
-	// known only once the steps below succeed.
-	if mode != CheckpointModePassive {
+	// released, and only if the barrier is still there to roll back. Otherwise
+	// a commit may have landed unseen, which is known only once the steps
+	// below succeed.
+	if barrierTx != nil {
+		if err = barrierTx.Rollback(); err != nil {
+			exec.state.forgetWAL()
+			return false, fmt.Errorf("rollback passive checkpoint barrier: %w", err)
+		}
+		barrierTx = nil
+	} else {
 		defer func() {
 			if err != nil {
 				exec.state.forgetWAL()
 			}
 		}()
-	}
-
-	if barrierTx != nil {
-		if err = rollback(barrierTx); err != nil {
-			return false, fmt.Errorf("rollback passive checkpoint barrier: %w", err)
-		}
-		barrierTx = nil
 	}
 
 	if err = db.bumpLitestreamSeq(ctx); err != nil {
@@ -2910,7 +2918,7 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 	if err != nil {
 		return nil, fmt.Errorf("pos: %w", err)
 	}
-	if !db.syncState.syncedSinceOpen {
+	if !db.syncState.syncedSinceOpen || pos.TXID == 0 {
 		return nil, &DBNotReadyError{Reason: "no sync since the read lock was taken"}
 	}
 
@@ -2937,12 +2945,9 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 }
 
 // snapshotWALEndOffset returns the WAL offset a snapshot may read up to for
-// the given position. db.syncState is read without db.mu because every writer
-// mutates it while holding execSem, which the caller also holds.
+// the given position. It comes from the LTX file, not from db.syncState, because
+// an offset counts only in the WAL with the salt it was read under.
 func (db *DB) snapshotWALEndOffset(pos ltx.Pos) (int64, error) {
-	if db.syncState.lastSyncedWALOffset > 0 {
-		return db.syncState.lastSyncedWALOffset, nil
-	}
 	if pos.TXID == 0 {
 		return WALHeaderSize, nil
 	}

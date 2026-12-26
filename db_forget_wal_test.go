@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/superfly/ltx"
 )
 
 // logHook calls fn with every message the DB logs, on the goroutine that logs
@@ -223,5 +226,181 @@ func TestDB_ForgetWAL_LimitedFirstSync(t *testing.T) {
 		t.Fatalf("test setup: the sync was not cut short: %+v", result)
 	}
 	exec(otherRow)
+	requireSameRows(t, db)
+}
+
+// A passive checkpoint is cancelled while the read lock is released. Its write
+// lock must stay until the read lock is back, or a commit lands unseen.
+func TestDB_ForgetWAL_CancelledPassiveCheckpoint(t *testing.T) {
+	// gap commits and truncates the WAL, if anything lets it, once cancel is done.
+	gap := func(t *testing.T, db *DB, exec func(string), cancel func()) (landed *bool) {
+		app, landed := openReadLockApp(t, db.Path()), new(bool)
+		once(db, "checkpoint", func() {
+			cancel()
+			time.Sleep(100 * time.Millisecond) // database/sql rolls back in the background
+			if _, err := app.ExecContext(context.Background(), `INSERT INTO t VALUES (99999)`); err == nil {
+				*landed = true
+				exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+			}
+		})
+		return landed
+	}
+	t.Run("Caller", func(t *testing.T) {
+		db, exec := newForgetWALTest(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		landed := gap(t, db, exec, cancel)
+		if err := db.Checkpoint(ctx, CheckpointModePassive); !errors.Is(err, context.Canceled) {
+			t.Fatalf("test setup: expected the checkpoint to be cancelled, got %v", err)
+		}
+		exec(otherRow)
+		requireSameRows(t, db)
+		if *landed {
+			t.Fatal("a commit landed while no lock was held")
+		}
+	})
+	// Close cancels the context of the monitor's sync on every normal stop.
+	t.Run("Close", func(t *testing.T) {
+		db, exec := newForgetWALTest(t)
+		db.MinCheckpointPageN = 1
+		exec(otherRow)
+		closed := make(chan error, 1)
+		landed := gap(t, db, exec, func() { go func() { closed <- db.Close(context.Background()) }() })
+		db.wg.Add(1)
+		go func() { // as monitor does
+			defer db.wg.Done()
+			_ = db.Sync(db.ctx)
+		}()
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Close hangs")
+		}
+		if err := db.Open(); err != nil {
+			t.Fatal(err)
+		}
+		exec(otherRow)
+		requireSameRows(t, db)
+		if *landed {
+			t.Fatal("a commit landed while no lock was held")
+		}
+	})
+}
+
+// The last sync ended at the WAL header, where there is no frame to check. A
+// commit made while the database was closed is then overwritten between the
+// check of the WAL and the read.
+func TestDB_ForgetWAL_OverwrittenAfterVerifyAtHeader(t *testing.T) {
+	db, exec := newForgetWALTest(t)
+	if err := db.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	} else if err := db.ResetLocalState(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// A transaction that spills and is rolled back leaves a WAL without commits.
+	exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	exec(`PRAGMA cache_size = 2`)
+	exec(`BEGIN`)
+	for range 10 {
+		exec(`INSERT INTO other VALUES (zeroblob(3500))`)
+	}
+	exec(`ROLLBACK`)
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	} else if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reopen(t, db, func() {
+		exec(`INSERT INTO t VALUES (99999)`)
+		exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	})
+	if exec, err := db.newSyncExecutor(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if info, err := db.verifyWithExecutor(t.Context(), exec); err != nil {
+		t.Fatal(err)
+	} else if info.offset != WALHeaderSize || info.snapshotting {
+		t.Fatalf("test setup: offset %d, full copy %v", info.offset, info.snapshotting)
+	}
+	once(db, "sync", func() { exec(otherRow) })
+	requireSameRows(t, db)
+}
+
+// The WAL restarts after the last sync. A snapshot holds only what that sync
+// saw, or a restore to its transaction, or to one soon after, has later rows.
+func TestDB_ForgetWAL_SnapshotAfterRestart(t *testing.T) {
+	db, exec := newForgetWALTest(t)
+	exec(`CREATE TABLE later (id INTEGER PRIMARY KEY)`)
+	for range 30 {
+		exec(otherRow)
+	}
+	if err := db.SyncAndWait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	pos, err := db.Pos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.execCheckpoint(t.Context(), CheckpointModePassive); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO t VALUES (99999)`)
+	exec(`INSERT INTO later VALUES (1)`)
+	if _, err := db.Snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	db.MaxSyncWALBytes = 1 // one transaction in each file
+	requireSameRows(t, db)
+
+	for i, want := range []string{"0 0", "1 0", "1 1"} {
+		out := filepath.Join(t.TempDir(), "restored")
+		opt := NewRestoreOptions()
+		opt.OutputPath, opt.TXID, opt.IntegrityCheck = out, pos.TXID+ltx.TXID(i), IntegrityCheckFull
+		if err := db.Replica.Restore(t.Context(), opt); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := openReadLockApp(t, out).QueryRow(`SELECT (SELECT COUNT(*) FROM t WHERE id = 99999) || ' ' || (SELECT COUNT(*) FROM later)`).Scan(&got); err != nil {
+			t.Fatal(err)
+		} else if got != want {
+			t.Errorf("restore of txid %s has later rows: %q, want %q", opt.TXID, got, want)
+		}
+	}
+}
+
+// A first sync that ends exactly at MaxSyncWALBytes has read the whole WAL.
+func TestDB_ForgetWAL_FirstSyncEndsAtLimit(t *testing.T) {
+	db, exec := newForgetWALTest(t)
+	reopen(t, db, func() { exec(`INSERT INTO other VALUES (zeroblob(30000))`) })
+	db.MaxSyncWALBytes = 5 * int64(WALFrameHeaderSize+4096)
+	if err := db.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if _, err := db.Snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	requireSameRows(t, db)
+}
+
+// A forgotten offset must not count for the size of the WAL either.
+func TestDB_ForgetWAL_StaleSize(t *testing.T) {
+	db, exec := newForgetWALTest(t)
+	reopen(t, db, func() {
+		db.TruncatePageN = 10 // the WAL was longer than this, and is not any more
+		exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		exec(otherRow)
+	})
+	once(db, "checkpoint", func() { t.Error("checkpoint of a small WAL") })
+	requireSameRows(t, db)
+}
+
+// Without local files there is no position that a snapshot could be labeled with.
+func TestDB_ForgetWAL_SnapshotAfterReset(t *testing.T) {
+	db, _ := newForgetWALTest(t)
+	if err := db.ResetLocalState(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if _, err := db.Snapshot(t.Context()); !errors.Is(err, ErrDBNotReady) {
+		t.Fatalf("expected ErrDBNotReady, got %v", err)
+	}
 	requireSameRows(t, db)
 }
