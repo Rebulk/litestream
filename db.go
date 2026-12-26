@@ -238,18 +238,20 @@ type syncState struct {
 	// trigger a feedback loop because stale file size exceeds threshold.
 	lastSyncedWALOffset int64
 
-	// syncedSinceOpen is set after the first successful sync of this DB
-	// instance. Before that, a WAL restart seen by verify happened while no
-	// Litestream process was watching the WAL, so a surviving old-generation
-	// frame at the last synced offset proves nothing about the commits that
-	// generation held after it: they may have been checkpointed and dropped.
+	// syncedSinceOpen is set once a sync of this DB instance has read the
+	// WAL to its end. Before that, a WAL restart seen by verify happened
+	// while no Litestream process was watching the WAL, so a surviving
+	// old-generation frame at the last synced offset proves nothing about
+	// the commits that generation held after it: they may have been
+	// checkpointed and dropped.
 	syncedSinceOpen bool
 }
 
-// forgetWAL is called when the read lock was not held for a while. The WAL may
-// have been checkpointed and restarted unseen, with commits that were never
-// read, so the next verify continues only in a WAL that is still the same one
-// and takes a full snapshot otherwise.
+// forgetWAL is called whenever the read lock was not held and no later sync has
+// proven what the WAL holds. It may have been checkpointed and restarted unseen,
+// with commits that were never read, so the next verify continues only in a WAL
+// that is still the same one and takes a full snapshot otherwise. Until then the
+// last synced position says nothing about the database, so SnapshotReader refuses.
 func (s *syncState) forgetWAL() {
 	s.syncedSinceOpen = false
 	s.syncedToWALEnd = false
@@ -945,7 +947,7 @@ func (db *DB) Close(ctx context.Context) (err error) {
 	db.f = nil
 	db.opened = false
 	db.rtx = nil
-	db.syncState.syncedSinceOpen = false
+	db.syncState.forgetWAL()
 	db.mu.Unlock()
 
 	if sqlDB != nil {
@@ -2056,7 +2058,7 @@ type syncResult struct {
 }
 
 func (db *DB) applySyncResult(state *syncState, result syncResult) {
-	state.syncedSinceOpen = true
+	state.syncedSinceOpen = state.syncedSinceOpen || !result.limited
 	state.lastSyncedWALOffset = result.newWALSize
 	state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
@@ -2132,7 +2134,7 @@ func (db *DB) applySyncExecutor(exec *syncExecutor, notify bool) {
 }
 
 func (exec *syncExecutor) applySyncResult(result syncResult) {
-	exec.state.syncedSinceOpen = true
+	exec.state.syncedSinceOpen = exec.state.syncedSinceOpen || !result.limited
 	exec.state.lastSyncedWALOffset = result.newWALSize
 	exec.state.syncedToWALEnd = result.syncedToWALEnd
 	if result.pos != nil {
@@ -2210,8 +2212,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 		// If we cannot verify the previous frame
 		var pfmError *PrevFrameMismatchError
 		if rd, err = NewWALReaderWithOffset(ctx, walFile, info.offset, info.salt1, info.salt2, walReaderLogger); errors.As(err, &pfmError) {
-			db.Logger.Log(ctx, internal.LevelTrace, "prev frame mismatch, snapshotting", "err", pfmError.Err)
-			info.offset = WALHeaderSize
+			// The WAL was restarted after verify looked at it.
+			db.Logger.Debug("prev frame mismatch, snapshotting", "err", pfmError.Err)
+			info.offset, info.snapshotting = WALHeaderSize, true
 			if rd, err = NewWALReader(walFile, walReaderLogger); err != nil {
 				return result, fmt.Errorf("new wal reader, after reset")
 			}
@@ -2689,6 +2692,16 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		exec.state.forgetWAL() // the read lock was released in between
 		return false, err
 	}
+	// Only a passive checkpoint holds the write lock while the read lock is
+	// released. In the other modes a commit may have landed unseen, which is
+	// known only once the steps below succeed.
+	if mode != CheckpointModePassive {
+		defer func() {
+			if err != nil {
+				exec.state.forgetWAL()
+			}
+		}()
+	}
 
 	if barrierTx != nil {
 		if err = rollback(barrierTx); err != nil {
@@ -2895,6 +2908,9 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 	}
 	if err != nil {
 		return nil, fmt.Errorf("pos: %w", err)
+	}
+	if !db.syncState.syncedSinceOpen {
+		return nil, &DBNotReadyError{Reason: "no sync since the read lock was taken"}
 	}
 
 	walEndOffset, err := db.snapshotWALEndOffset(pos)
