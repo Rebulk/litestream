@@ -46,6 +46,10 @@ const (
 	SyncErrorLogInterval  = 30 * time.Second // Rate-limit repeated error logging
 )
 
+// errReadLockLost means the read lock could not be taken again after a
+// checkpoint. It is never treated as an ordinary busy error.
+var errReadLockLost = errors.New("cannot reacquire read lock")
+
 // DB represents a managed instance of a SQLite database in the file system.
 //
 // Checkpoint Strategy:
@@ -240,6 +244,15 @@ type syncState struct {
 	// frame at the last synced offset proves nothing about the commits that
 	// generation held after it: they may have been checkpointed and dropped.
 	syncedSinceOpen bool
+}
+
+// forgetWAL is called when the read lock was not held for a while. The WAL may
+// have been checkpointed and restarted unseen, with commits that were never
+// read, so the next verify continues only in a WAL that is still the same one
+// and takes a full snapshot otherwise.
+func (s *syncState) forgetWAL() {
+	s.syncedSinceOpen = false
+	s.syncedToWALEnd = false
 }
 
 type syncExecutor struct {
@@ -1081,6 +1094,8 @@ func (db *DB) syncReplicaWithRetry(ctx context.Context) error {
 // This prevents SQLite from removing the WAL file when connections close.
 // Only the last connection to close can remove it, and that is this one.
 func (db *DB) setPersistWAL(ctx context.Context) error {
+	ctx = context.WithoutCancel(ctx) // see acquireReadLock
+
 	conn, err := db.lockDB.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("get connection: %w", err)
@@ -1108,6 +1123,12 @@ func (db *DB) init(ctx context.Context) (err error) {
 	// Exit if already initialized.
 	if db.db != nil {
 		return nil
+	}
+
+	// A sync that waited for Close to finish must not open the database again:
+	// nothing would release its read lock.
+	if err := db.ctx.Err(); err != nil {
+		return fmt.Errorf("db closed: %w", err)
 	}
 
 	// Exit if no database file exists.
@@ -1282,10 +1303,17 @@ func (db *DB) verifyHeadersMatch() error {
 */
 
 // acquireReadLock begins a read transaction on the database to prevent checkpointing.
+//
+// The transaction outlives the call, so it ignores the caller's cancellation:
+// database/sql rolls a transaction back when its context ends, and the read
+// lock would be gone while db.rtx is still set. It is not bound to db.ctx
+// either, because Close cancels that before its final sync. Only
+// releaseReadLock ends it.
 func (db *DB) acquireReadLock(ctx context.Context) error {
 	if db.rtx != nil {
 		return nil
 	}
+	ctx = context.WithoutCancel(ctx)
 
 	// database/sql may have replaced the connection since the last read lock.
 	if err := db.setPersistWAL(ctx); err != nil {
@@ -1617,7 +1645,7 @@ func (db *DB) effectiveTruncatePageN() int {
 
 // isSQLiteBusyError returns true if the error is an SQLITE_BUSY error.
 func isSQLiteBusyError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, errReadLockLost) {
 		return false
 	}
 	// Check for "database is locked" or "SQLITE_BUSY" in error message
@@ -2051,6 +2079,14 @@ func (db *DB) newSyncExecutor(ctx context.Context) (*syncExecutor, error) {
 		return nil, err
 	} else if db.db == nil {
 		return nil, nil
+	}
+
+	// A checkpoint may have failed to take the read lock again.
+	if db.rtx == nil {
+		if err := db.acquireReadLock(ctx); err != nil {
+			return nil, fmt.Errorf("%w: %w", errReadLockLost, err)
+		}
+		db.syncState.forgetWAL()
 	}
 
 	pos, err := db.Pos()
@@ -2650,6 +2686,7 @@ func (db *DB) checkpointWithExecutor(ctx context.Context, mode string, exec *syn
 		})
 	walFrameN, err := db.execCheckpoint(ctx, mode)
 	if err != nil {
+		exec.state.forgetWAL() // the read lock was released in between
 		return false, err
 	}
 
@@ -2775,11 +2812,16 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN int, e
 	}()
 
 	// Ensure the read lock has been removed before issuing a checkpoint.
-	// We defer the re-acquire to ensure it occurs even on an early return.
+	// We defer the re-acquire to ensure it occurs even on an early return. If
+	// it fails, the next sync tries again.
 	if err := db.releaseReadLock(); err != nil {
 		return 0, fmt.Errorf("release read lock: %w", err)
 	}
-	defer func() { _ = db.acquireReadLock(ctx) }()
+	defer func() {
+		if e := db.acquireReadLock(ctx); e != nil {
+			err = errors.Join(err, fmt.Errorf("%w: %w", errReadLockLost, e))
+		}
+	}()
 
 	// A non-forced checkpoint is issued as "PASSIVE". This will only checkpoint
 	// if there are not pending transactions. A forced checkpoint ("RESTART")
@@ -2794,11 +2836,6 @@ func (db *DB) execCheckpoint(ctx context.Context, mode string) (walFrameN int, e
 		return 0, err
 	}
 	db.Logger.Debug("checkpoint", "mode", mode, "result", fmt.Sprintf("%d,%d,%d", row[0], row[1], row[2]))
-
-	// Reacquire the read lock immediately after the checkpoint.
-	if err := db.acquireReadLock(ctx); err != nil {
-		return 0, fmt.Errorf("reacquire read lock: %w", err)
-	}
 
 	return row[1], nil
 }
