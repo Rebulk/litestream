@@ -50,6 +50,10 @@ const (
 // checkpoint. It is never treated as an ordinary busy error.
 var errReadLockLost = errors.New("cannot reacquire read lock")
 
+// errWALRestarted means that the WAL was restarted while it was being read, so
+// what was read may be a mix of old and new frames. Trying again helps.
+var errWALRestarted = &DBNotReadyError{Reason: "wal restarted while it was read"}
+
 // DB represents a managed instance of a SQLite database in the file system.
 //
 // Checkpoint Strategy:
@@ -2269,7 +2273,7 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	// Exit if we have no new WAL pages and we aren't snapshotting.
 	if !info.snapshotting && sz == 0 {
 		db.Logger.Log(ctx, internal.LevelTrace, "sync: skip", "reason", "no new wal pages")
-		return result, nil
+		return result, db.checkWALNotRestarted(rd.salt1, rd.salt2)
 	}
 
 	tmpFilename := filename + ".tmp"
@@ -2355,6 +2359,9 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 			}
 			return result, fmt.Errorf("write ltx from wal: %w", err)
 		}
+	}
+	if err := db.checkWALNotRestarted(rd.salt1, rd.salt2); err != nil {
+		return result, err
 	}
 
 	// Encode final trailer to the end of the LTX file.
@@ -2446,6 +2453,24 @@ func (db *DB) sync(ctx context.Context, checkpointing bool, exec *syncExecutor, 
 	db.Logger.Debug("db sync", "status", "ok")
 
 	return result, nil
+}
+
+// checkWALNotRestarted returns errWALRestarted unless the WAL still has the
+// given salts. It must run after the last read of a WAL frame.
+//
+// If every frame was already in the database file when the read lock was taken,
+// the lock does not stop SQLite from restarting the WAL. SQLite then writes the
+// new header before it overwrites the first frame, or truncates the file, so an
+// unchanged header proves that every frame read before it was intact. That can
+// happen only once: the lock does stop SQLite from copying the new frames into
+// the database file, and it restarts only a WAL that was copied completely. For
+// the same reason the pages of the database file itself do not change.
+func (db *DB) checkWALNotRestarted(salt1, salt2 uint32) error {
+	hdr, err := readWALHeader(db.WALPath())
+	if err != nil || binary.BigEndian.Uint32(hdr[16:]) != salt1 || binary.BigEndian.Uint32(hdr[20:]) != salt2 {
+		return errWALRestarted
+	}
+	return nil
 }
 
 func (db *DB) writeLTXFromDB(ctx context.Context, enc *ltx.Encoder, walFile *os.File, commit uint32, pageMap map[uint32]int64) error {
@@ -2866,6 +2891,7 @@ type snapshotReadPosition struct {
 	pos          ltx.Pos
 	pageSize     int
 	walEndOffset int64
+	salt1, salt2 uint32 // of the WAL that walEndOffset belongs to
 	db           *DB
 	closeOnce    sync.Once
 }
@@ -2922,7 +2948,7 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 		return nil, &DBNotReadyError{Reason: "no sync since the read lock was taken"}
 	}
 
-	walEndOffset, err := db.snapshotWALEndOffset(pos)
+	walEndOffset, salt1, salt2, err := db.snapshotWALEndOffset(pos)
 	if err != nil {
 		return nil, err
 	}
@@ -2940,6 +2966,8 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 		pos:          pos,
 		pageSize:     pageSize,
 		walEndOffset: walEndOffset,
+		salt1:        salt1,
+		salt2:        salt2,
 		db:           db,
 	}, nil
 }
@@ -2947,21 +2975,21 @@ func (db *DB) snapshotPosition(ctx context.Context) (*snapshotReadPosition, erro
 // snapshotWALEndOffset returns the WAL offset a snapshot may read up to for
 // the given position. It comes from the LTX file, not from db.syncState, because
 // an offset counts only in the WAL with the salt it was read under.
-func (db *DB) snapshotWALEndOffset(pos ltx.Pos) (int64, error) {
+func (db *DB) snapshotWALEndOffset(pos ltx.Pos) (offset int64, salt1, salt2 uint32, err error) {
 	if pos.TXID == 0 {
-		return WALHeaderSize, nil
+		return WALHeaderSize, 0, 0, nil
 	}
 
 	ltxPath := db.LTXPath(0, pos.TXID, pos.TXID)
 	f, err := os.Open(ltxPath)
 	if err != nil {
-		return 0, NewLTXError("open", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), err)
+		return 0, 0, 0, NewLTXError("open", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), err)
 	}
 	defer func() { _ = f.Close() }()
 
 	dec := ltx.NewDecoder(f)
 	if err := dec.DecodeHeader(); err != nil {
-		return 0, NewLTXError("decode", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
+		return 0, 0, 0, NewLTXError("decode", ltxPath, 0, uint64(pos.TXID), uint64(pos.TXID), fmt.Errorf("%w: %w", ErrLTXCorrupted, err))
 	}
 
 	// Compare WAL headers. If the WAL was restarted since this LTX file was
@@ -2969,17 +2997,17 @@ func (db *DB) snapshotWALEndOffset(pos ltx.Pos) (int64, error) {
 	// apply to the current WAL.
 	hdr, err := readWALHeader(db.WALPath())
 	if os.IsNotExist(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return WALHeaderSize, nil
+		return WALHeaderSize, 0, 0, nil
 	} else if err != nil {
-		return 0, fmt.Errorf("cannot read wal header: %w", err)
+		return 0, 0, 0, fmt.Errorf("cannot read wal header: %w", err)
 	}
-	salt1 := binary.BigEndian.Uint32(hdr[16:])
-	salt2 := binary.BigEndian.Uint32(hdr[20:])
+	salt1 = binary.BigEndian.Uint32(hdr[16:])
+	salt2 = binary.BigEndian.Uint32(hdr[20:])
 	if salt1 != dec.Header().WALSalt1 || salt2 != dec.Header().WALSalt2 {
-		return WALHeaderSize, nil
+		return WALHeaderSize, 0, 0, nil
 	}
 
-	return dec.Header().WALOffset + dec.Header().WALSize, nil
+	return dec.Header().WALOffset + dec.Header().WALSize, salt1, salt2, nil
 }
 
 func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io.ReadCloser, error) {
@@ -3005,21 +3033,31 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 		}
 		defer walFile.Close()
 
+		// restarted returns err, or errWALRestarted if that is the reason or
+		// was not noticed. It takes the salts of the position, not of rd: the
+		// WAL may have been restarted before rd opened it.
+		maxBytes := pos.walEndOffset - WALHeaderSize
+		restarted := func(err error) error {
+			if maxBytes > 0 && db.checkWALNotRestarted(pos.salt1, pos.salt2) != nil {
+				return errWALRestarted
+			}
+			return err
+		}
+
 		rd, err := NewWALReader(walFile, db.Logger.With(LogKeySubsystem, LogSubsystemWALReader))
 		if err != nil {
-			pw.CloseWithError(fmt.Errorf("new wal reader: %w", err))
+			pw.CloseWithError(restarted(fmt.Errorf("new wal reader: %w", err)))
 			return
 		}
 
 		// Build a mapping of changed page numbers and their latest content.
-		maxBytes := pos.walEndOffset - WALHeaderSize
 		pageMap := make(map[uint32]int64)
 		var maxOffset int64
 		var walCommit uint32
 		if maxBytes > 0 {
 			pageMap, maxOffset, walCommit, _, err = rd.pageMap(ctx, maxBytes)
 			if err != nil {
-				pw.CloseWithError(fmt.Errorf("page map: %w", err))
+				pw.CloseWithError(restarted(fmt.Errorf("page map: %w", err)))
 				return
 			}
 		}
@@ -3028,7 +3066,7 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 		}
 
 		if maxOffset > pos.walEndOffset {
-			pw.CloseWithError(fmt.Errorf("snapshot wal read exceeded bound: max offset %d > end offset %d", maxOffset, pos.walEndOffset))
+			pw.CloseWithError(restarted(fmt.Errorf("snapshot wal read exceeded bound: max offset %d > end offset %d", maxOffset, pos.walEndOffset)))
 			return
 		}
 		walOffset, walSize := snapshotHeaderWALRange(maxOffset, int64(WALFrameHeaderSize+pos.pageSize))
@@ -3065,7 +3103,12 @@ func (db *DB) snapshotReader(ctx context.Context, pos *snapshotReadPosition) (io
 		}
 
 		if err := db.writeLTXFromDB(ctx, enc, walFile, commit, pageMap); err != nil {
-			pw.CloseWithError(fmt.Errorf("write snapshot ltx: %w", err))
+			pw.CloseWithError(restarted(fmt.Errorf("write snapshot ltx: %w", err)))
+			return
+		}
+		// Before the reader gets its EOF, or the client would keep the file.
+		if err := restarted(nil); err != nil {
+			pw.CloseWithError(err)
 			return
 		}
 
