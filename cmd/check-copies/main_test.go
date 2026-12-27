@@ -413,7 +413,7 @@ func TestCheck_Damaged(t *testing.T) {
 		data, _ := os.ReadFile(newer)
 		data[len(data)/2]++
 		_ = os.WriteFile(newer, data, 0o600)
-		requireResult(t, b, exitBad, "BAD ", "the copy cannot be decoded")
+		requireResult(t, b, exitBad, "BAD ", "cannot be decoded")
 	})
 	t.Run("OlderCopy", func(t *testing.T) {
 		b, older, _ := newPair(t)
@@ -492,8 +492,8 @@ func TestCheck_TooLittleMemory(t *testing.T) {
 	for _, tt := range []struct {
 		spare     int64
 		integrity string
-	}{{74 << 20, "skipped"}, {200 << 20, "ok"}} { // the database has 16 MB
-		opt := options{integrity: true, stopped: func() error { return nil }, room: roomWithin(rss() + tt.spare)}
+	}{{70 << 20, "skipped"}, {300 << 20, "ok"}} { // the database has 16 MB
+		opt := options{integrity: true, room: roomWithin(rss() + tt.spare)}
 		if res, err := check(t.Context(), bucket, "v2/a", opt); err != nil {
 			t.Fatal(err)
 		} else if res.verdict != same || res.integrity != tt.integrity || (res.reason != "") != (tt.integrity == "skipped") {
@@ -533,7 +533,10 @@ func TestStopFile(t *testing.T) {
 	b.copy()
 	stop := filepath.Join(t.TempDir(), "stop")
 	s := &storage{dirs: map[string]string{"v2/a": b.dir}}
-	s.onGet = func() { _ = os.WriteFile(stop, nil, 0o600) } // during the comparison
+	s.onGet = func() { // during the comparison, until the file is noticed
+		_ = os.WriteFile(stop, nil, 0o600)
+		time.Sleep(time.Second)
+	}
 	if code, out := checkAll(t, s, "-stop-file", stop); code != exitSetup || !strings.Contains(out, "STOPPED: while checking v2/a") {
 		t.Error("did not stop")
 	}

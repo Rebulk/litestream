@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -26,8 +27,8 @@ const (
 	sameLater  = "SAME-AT-Y"   // equal at Y; X itself cannot be built a second way
 	cannotTell = "CANNOT-TELL" // see the reason
 	differs    = "DIFFERS"     // both pass integrity_check, but one of them is wrong
-	olderBad   = "OLDER-BAD"   // the second way fails integrity_check, the copy passes
-	bad        = "BAD"         // the copy fails integrity_check or cannot be decoded
+	olderBad   = "OLDER-BAD"   // the older copy or a change file is damaged, the copy is not
+	bad        = "BAD"         // the copy cannot be restored, or fails integrity_check
 )
 
 type result struct {
@@ -44,12 +45,12 @@ type result struct {
 	files           int
 	imageMB         int
 	integrity       string // of the copy under test, brought forward to Y
+	unused          [2]int // how many pages each way calls unused, from page 1
 }
 
 type options struct {
 	integrity bool
 	room      func(need int64) error // is there memory for the image?
-	stopped   func() error
 }
 
 // check builds the newest scheduled copy of db a second way, from the copy
@@ -85,14 +86,20 @@ func check(ctx context.Context, b *bucket, db string, opt options) (res result, 
 	res.files = len(route) + 1
 	res.y = route[len(route)-1].max
 
-	img, diff, err := compare(ctx, b, db, *test, route, &res, opt)
+	img, diff, err := compare(ctx, b, db, test, route, &res, opt)
 	defer img.free()
-	if err != nil {
+	var broken *badFile
+	if errors.As(err, &broken) && broken.file == *test {
+		res.verdict, res.reason = bad, "the copy "+broken.why
+		return res, nil
+	} else if errors.As(err, &broken) {
+		return checkAlone(ctx, b, db, *test, res, broken, opt)
+	} else if err != nil {
 		return res, err
 	}
 
 	res.integrity = "skipped"
-	var unused map[uint32]bool
+	var unused, unusedToo map[uint32]bool
 	if img != nil {
 		unused = img.unusedPages()
 		if res.integrity, err = img.check(ctx); err != nil {
@@ -102,47 +109,77 @@ func check(ctx context.Context, b *bucket, db string, opt options) (res result, 
 	}
 	ok := res.integrity == "ok" || res.integrity == "skipped"
 
+	olderOK := "ok"
 	if len(diff) > 0 && img != nil {
-		second, _, err := compare(ctx, b, db, file{}, route, &result{}, opt)
+		second, _, err := compare(ctx, b, db, nil, route, &result{}, opt)
 		defer second.free()
 		if err != nil {
 			return res, err
 		}
-		if second == nil {
-			res.different = len(diff)
-			res.verdict, res.reason = differs, "no memory to look at the second way"
-			return res, nil
-		}
-		both := second.unusedPages()
-		for _, pgno := range diff {
-			if unused[pgno] && both[pgno] {
-				res.free++
-			} else {
-				res.different++
+		if second != nil {
+			unusedToo = second.unusedPages()
+			if olderOK, err = second.check(ctx); err != nil {
+				return res, err
 			}
 		}
-		secondOK, err := second.check(ctx)
-		if err != nil {
-			return res, err
+	}
+
+	// A page matters unless it is unused on both ways. Without the images only
+	// the number of unused pages is known.
+	for _, pgno := range diff {
+		if (unused == nil || unused[pgno]) && (unusedToo == nil || unusedToo[pgno]) {
+			res.free++
+		} else {
+			res.different++
 		}
-		if res.different > 0 && ok && secondOK != "ok" {
-			res.verdict, res.reason = olderBad, "the older copy or a change file fails: "+secondOK
-			return res, nil
-		}
-	} else {
-		res.different = len(diff)
+	}
+	unsure := unused == nil || unusedToo == nil
+	if unsure && (res.different > 0 || res.free > min(res.unused[0], res.unused[1])) {
+		res.different, res.free, unsure = len(diff), 0, false
 	}
 
 	switch {
 	case !ok:
 		res.verdict, res.reason = bad, "integrity_check: "+res.integrity
+	case res.different > 0 && olderOK != "ok":
+		res.verdict, res.reason = olderBad, "integrity_check of the second way: "+olderOK
 	case res.different > 0:
 		res.verdict, res.reason = differs, "one of the two ways is wrong"
+	case unsure && res.free > 0:
+		res.different, res.free = res.free, 0
+		res.verdict, res.reason = cannotTell, "it is not known whether the different pages are in use; integrity_check would tell"
 	case res.y != res.x:
 		res.verdict = sameLater
 	default:
 		res.verdict = same
 	}
+	return res, nil
+}
+
+// checkAlone looks at the copy when the second way is broken, which says
+// nothing about the copy itself.
+func checkAlone(ctx context.Context, b *bucket, db string, test file, res result, broken *badFile, opt options) (result, error) {
+	res.y, res.between, res.compared, res.counters = res.x, 0, 0, false
+	img, _, err := compare(ctx, b, db, nil, []file{test}, &res, opt)
+	defer img.free()
+	var also *badFile
+	if errors.As(err, &also) {
+		res.verdict, res.reason = bad, "the copy "+also.why
+		return res, nil
+	} else if err != nil {
+		return res, err
+	}
+	res.integrity = "skipped"
+	if img != nil {
+		if res.integrity, err = img.check(ctx); err != nil {
+			return res, err
+		} else if res.integrity != "ok" {
+			res.verdict, res.reason = bad, "integrity_check: "+res.integrity
+			return res, nil
+		}
+	}
+	res.verdict = olderBad
+	res.reason = fmt.Sprintf("the file for transactions %d to %d %s; the copy was only checked by itself", broken.min, broken.max, broken.why)
 	return res, nil
 }
 
@@ -196,89 +233,172 @@ func secondWay(ctx context.Context, b *bucket, db string, older *file, x ltx.TXI
 	return route, "", nil
 }
 
-// source is one file that is read page by page.
+// source is one file that is read page by page. It accepts only what a restore
+// accepts, because the library reads some broken files without an error.
 type source struct {
 	file
-	rd   io.ReadCloser
+	rd   *reader
 	dec  *ltx.Decoder
-	pgno uint32 // 0 after the last page
+	pgno uint32 // 0 before the first and after the last page
+	n    int64  // pages read
 	data []byte
 }
 
-// badFile means that a file was read, but its contents are not valid.
+// badFile means that a file was read, but cannot be used for a restore.
 type badFile struct {
-	f   file
-	err error
+	file
+	why string
 }
 
-func (e *badFile) Error() string { return "invalid file: " + e.err.Error() }
+func (e *badFile) Error() string { return "a file " + e.why }
+
+func (s *source) bad(format string, a ...any) error {
+	return &badFile{s.file, fmt.Sprintf(format, a...)}
+}
+
+// decode calls the library, which panics on some broken files.
+func (s *source) decode(fn func() error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = s.bad("cannot be decoded")
+		}
+	}()
+	if err := fn(); err == nil || err == io.EOF {
+		return err
+	} else if s.rd.err != nil {
+		return s.rd.err // not read completely: says nothing about the file
+	}
+	return s.bad("cannot be decoded")
+}
 
 func (s *source) next() error {
-	var hdr ltx.PageHeader
-	err := s.dec.DecodePage(&hdr, s.data)
+	hdr := s.dec.Header()
+	lock := ltx.LockPgno(hdr.PageSize)
+	want := s.pgno + 1 // the next page of a complete database
+	if want == lock {
+		want++
+	}
+
+	// The library makes room for a page before it reads it, so a broken size
+	// could take 4 GB.
+	if size, err := s.rd.pageSize(); err != nil {
+		return err
+	} else if size > 2*int64(hdr.PageSize) {
+		return s.bad("cannot be decoded")
+	}
+	var page ltx.PageHeader
+	err := s.decode(func() error { return s.dec.DecodePage(&page, s.data) })
 	if err == io.EOF {
-		s.pgno, err = 0, s.dec.Close() // verifies the checksum of the file
-	} else {
-		s.pgno = hdr.Pgno
+		s.pgno = 0
+		if hdr.IsSnapshot() && want <= hdr.Commit {
+			return s.bad("ends before page %d of %d", want, hdr.Commit)
+		}
+		// Only a list of the pages follows. The library loads all that is left
+		// into memory, which can be most of a file that is damaged here.
+		if left := s.size - s.rd.n; left > 32*s.n+1<<20 {
+			return s.bad("has %d bytes after its last page", left)
+		}
+		if err = s.decode(s.dec.Close); err == io.EOF { // it verifies the checksum
+			err = s.bad("cannot be decoded")
+		}
+		return err
+	} else if err != nil {
+		return err
 	}
-	return s.wrap(err)
+
+	switch {
+	case page.Pgno == lock:
+		return s.bad("has page %d, which SQLite never uses", lock)
+	case page.Pgno > hdr.Commit:
+		return s.bad("has page %d, but its header says %d pages", page.Pgno, hdr.Commit)
+	case page.Pgno < want:
+		return s.bad("has page %d in the wrong place", page.Pgno)
+	case hdr.IsSnapshot() && page.Pgno != want:
+		return s.bad("has no page %d", want)
+	}
+	s.pgno = page.Pgno
+	s.n++
+	return nil
 }
 
-func (s *source) wrap(err error) error {
-	var r *reader
-	if err == nil {
-		return nil
-	} else if r, _ = s.rd.(*reader); r != nil && r.err != nil {
-		return r.err // not read completely: says nothing about the file
-	}
-	return &badFile{s.file, err}
-}
-
-// reader remembers why reading failed, to tell a broken file from a broken line.
+// reader counts, and remembers why reading failed, to tell a broken file from
+// a broken line.
 type reader struct {
-	io.ReadCloser
+	io.Closer
+	buf *bufio.Reader
+	n   int64
 	err error
+}
+
+func newReader(rd io.ReadCloser) *reader {
+	return &reader{Closer: rd, buf: bufio.NewReaderSize(rd, 16<<10)}
 }
 
 func (r *reader) Read(p []byte) (int, error) {
-	n, err := r.ReadCloser.Read(p)
+	n, err := r.buf.Read(p)
+	r.n += int64(n)
 	if err != nil && err != io.EOF {
 		r.err = err
 	}
 	return n, err
 }
 
+// pageSize returns the size of the compressed page that follows, or 0 if there
+// is none or it has no size.
+func (r *reader) pageSize() (int64, error) {
+	b, err := r.buf.Peek(ltx.PageHeaderSize + 4)
+	if err == io.EOF {
+		return 0, nil
+	} else if err != nil {
+		r.err = err
+		return 0, err
+	}
+	if binary.BigEndian.Uint16(b[4:])&ltx.PageHeaderFlagSize == 0 {
+		return 0, nil
+	}
+	return int64(binary.BigEndian.Uint32(b[ltx.PageHeaderSize:])), nil
+}
+
 // compare reads all files at once, in order of page numbers. It returns the
 // database of the copy under test at transaction Y, and the pages in which the
 // second way differs. Without a copy under test it only builds the second way.
-func compare(ctx context.Context, b *bucket, db string, test file, route []file, res *result, opt options) (img *image, diff []uint32, err error) {
+func compare(ctx context.Context, b *bucket, db string, test *file, route []file, res *result, opt options) (img *image, diff []uint32, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var sources []*source
+	var done bool
 	defer func() {
 		for _, s := range sources {
 			_ = s.rd.Close()
 		}
-		if err != nil {
+		if !done { // also after a panic
 			img.free()
 			img = nil
 		}
 	}()
 	open := func(f file) (*source, error) {
-		rd := &reader{ReadCloser: internal.NewResumableReader(ctx, opener{b, db}, f.level, f.min, f.max, f.size, nil, slog.New(slog.DiscardHandler))}
+		rd := newReader(internal.NewResumableReader(ctx, opener{b, db}, f.level, f.min, f.max, f.size, nil, slog.New(slog.DiscardHandler)))
 		s := &source{file: f, rd: rd, dec: ltx.NewDecoder(rd)}
 		sources = append(sources, s)
-		if err := s.dec.DecodeHeader(); err != nil {
-			return nil, s.wrap(err)
+		if err := s.decode(s.dec.DecodeHeader); err == io.EOF {
+			return nil, s.bad("is empty")
+		} else if err != nil {
+			return nil, err
 		}
 		hdr := s.dec.Header()
 		if hdr.MinTXID != f.min || hdr.MaxTXID != f.max || hdr.PageSize != sources[0].dec.Header().PageSize {
-			return nil, &badFile{f, errors.New("the header does not fit the name or the other files")}
+			return nil, s.bad("has a header that does not fit its name or the other files")
 		}
 		s.data = make([]byte, hdr.PageSize)
 		return s, s.next()
 	}
 
+	var copied *source // first: if two files are bad, this one is reported
+	if test != nil {
+		if copied, err = open(*test); err != nil {
+			return nil, nil, err
+		}
+	}
 	way := make([]*source, len(route))
 	for i, f := range route {
 		if way[i], err = open(f); err != nil {
@@ -288,12 +408,6 @@ func compare(ctx context.Context, b *bucket, db string, test file, route []file,
 	last := way[len(way)-1]
 	hdr := last.dec.Header()
 	commit, pageSize := hdr.Commit, int(hdr.PageSize)
-	var copied *source
-	if test.max != 0 {
-		if copied, err = open(test); err != nil {
-			return nil, nil, err
-		}
-	}
 	late := copied != nil && last.max > test.max // Y is after X
 
 	if opt.integrity {
@@ -308,7 +422,7 @@ func compare(ctx context.Context, b *bucket, db string, test file, route []file,
 
 	for n := 0; ; n++ {
 		if n%1024 == 0 {
-			if err := errors.Join(ctx.Err(), opt.stopped()); err != nil {
+			if err := ctx.Err(); err != nil {
 				return img, nil, err
 			}
 		}
@@ -339,6 +453,13 @@ func compare(ctx context.Context, b *bucket, db string, test file, route []file,
 			res.between++
 		}
 
+		if pgno == 1 {
+			for i, page := range [][]byte{first, second} {
+				if page != nil {
+					res.unused[i] = int(binary.BigEndian.Uint32(page[36:]))
+				}
+			}
+		}
 		if pgno <= commit {
 			res.compared++
 			switch {
@@ -367,14 +488,15 @@ func compare(ctx context.Context, b *bucket, db string, test file, route []file,
 		}
 	}
 
-	// Every page but SQLite's lock page must be there.
+	// The files are complete, but together they must be complete as well.
 	want := int(commit)
 	if ltx.LockPgno(uint32(pageSize)) <= commit {
 		want--
 	}
 	if res.compared != want {
-		return img, nil, fmt.Errorf("%d of %d pages are missing in both ways", want-res.compared, want)
+		return img, nil, last.bad("leaves %d of %d pages without contents", want-res.compared, want)
 	}
+	done = true
 	return img, diff, nil
 }
 

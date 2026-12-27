@@ -24,6 +24,7 @@ import (
 
 	"github.com/aws/smithy-go"
 	"github.com/superfly/ltx"
+	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
 
 	"github.com/benbjohnson/litestream"
@@ -37,7 +38,24 @@ const (
 	exitSetup = 3 // nothing, or not everything, was checked
 )
 
-func main() { os.Exit(run(os.Args[1:], os.Stdout)) }
+func main() {
+	// A crash must not write the memory or a stack trace anywhere. The memory
+	// has databases in it.
+	_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{})
+	_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+	debug.SetTraceback("none")
+	os.Exit(run(os.Args[1:], os.Stdout))
+}
+
+// worse returns the exit code after another result. A wrong copy stays the most
+// important one.
+func worse(code, next int) int {
+	order := map[int]int{exitGood: 0, exitTell: 1, exitSetup: 2, exitBad: 3}
+	if order[next] > order[code] {
+		return next
+	}
+	return code
+}
 
 func run(args []string, w io.Writer) int {
 	fs := flag.NewFlagSet("check-copies", flag.ContinueOnError)
@@ -73,6 +91,16 @@ func run(args []string, w io.Writer) int {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer cancel()
+	if *stopFile != "" {
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(*stopFile); err == nil {
+					cancel()
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+		}()
+	}
 	b, err := newBucket(*name, *region, *endpoint)
 	if err != nil {
 		return fail("%s", err)
@@ -111,47 +139,36 @@ func run(args []string, w io.Writer) int {
 		dbs = []string{*only}
 	}
 
-	opt := options{
-		integrity: !*noIntegrity,
-		stopped: func() error {
-			if *stopFile != "" {
-				if _, err := os.Stat(*stopFile); err == nil {
-					return errors.New("stop file found")
-				}
-			}
-			return nil
-		},
-		room: roomWithin(limit),
-	}
-
+	opt := options{integrity: !*noIntegrity, room: roomWithin(limit)}
 	started, code, checked, count := time.Now(), exitGood, 0, map[string]int{}
 	fmt.Fprintf(w, "started %s\n", started.UTC().Format(time.RFC3339))
 	for _, db := range dbs {
-		if err := errors.Join(ctx.Err(), opt.stopped()); err != nil {
-			code = max(code, fail("%s", err))
+		if ctx.Err() != nil {
+			code = worse(code, fail("before checking %s", db))
 			break
 		}
 		t, read := time.Now(), b.read.Load()
 		var res result
-		for range 2 {
-			res, err = check(ctx, b, db, opt)
-			// Look again if a file is missing: it may have been merged just now.
+		for try := range 2 {
+			if try > 0 {
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+				}
+			}
+			res, err = checkSafely(ctx, b, db, opt)
+			// Look again if a file is missing: it may have been merged just now,
+			// or not be uploaded yet.
 			var api smithy.APIError
 			if !res.hole && (!errors.As(err, &api) || api.ErrorCode() != "NoSuchKey") {
 				break
 			}
 		}
-		if ctx.Err() != nil || opt.stopped() != nil {
-			code = max(code, fail("while checking %s", db))
+		if ctx.Err() != nil {
+			code = worse(code, fail("while checking %s", db))
 			break
 		}
-		var broken *badFile
-		if errors.As(err, &broken) {
-			res.verdict, res.reason = olderBad, "the older copy or a change file cannot be decoded"
-			if broken.f.level == litestream.SnapshotLevel && broken.f.max == res.x {
-				res.verdict, res.reason = bad, "the copy cannot be decoded"
-			}
-		} else if err != nil {
+		if err != nil {
 			res.verdict, res.reason = cannotTell, b.explain(err)
 		}
 		checked++
@@ -162,10 +179,10 @@ func run(args []string, w io.Writer) int {
 		switch res.verdict {
 		case same:
 			if opt.integrity && res.integrity != "ok" {
-				code = max(code, exitTell)
+				code = worse(code, exitTell)
 			}
 		case sameLater, cannotTell:
-			code = max(code, exitTell)
+			code = worse(code, exitTell)
 		default:
 			if code = exitBad; !*keepGoing {
 				fmt.Fprintf(w, "stopped after a wrong copy; -keep-going goes on\n")
@@ -185,11 +202,23 @@ done:
 	return code
 }
 
-// roomWithin tells whether a database fits into the limit, with 64 MB to spare.
+// checkSafely turns a panic into an error, so that one database cannot end the
+// run. The panic is not printed: it could have contents in it.
+func checkSafely(ctx context.Context, b *bucket, db string, opt options) (res result, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("this program failed on it, please report that")
+		}
+	}()
+	return check(ctx, b, db, opt)
+}
+
+// roomWithin tells whether a database fits into the limit. The library's lists
+// of pages grow with the database: with 1.4 GB all else needed 121 MB.
 func roomWithin(limit int64) func(need int64) error {
 	return func(need int64) error {
-		if used := rss() + 64<<20; limit != 0 && need > limit-used {
-			return fmt.Errorf("integrity_check needs a memory limit of %d MB", (used+need)>>20+1)
+		if all := rss() + need + need/16 + 64<<20; limit != 0 && all > limit {
+			return fmt.Errorf("integrity_check needs a memory limit of %d MB", all>>20+1)
 		}
 		return nil
 	}
@@ -219,33 +248,54 @@ func report(w io.Writer, db string, r result, d time.Duration, read int64) {
 	fmt.Fprintln(w)
 }
 
-// canRead lists the copies of a database and reads the start of the newest one,
-// or of a change file if there is no copy.
+// canRead lists the files of a database and reads the start of a copy and of a
+// change file. What is in them does not matter here: a damaged one is for check
+// to report.
 func canRead(ctx context.Context, b *bucket, db string) error {
-	for _, level := range []int{litestream.SnapshotLevel, 0, 1, 2, 3} {
+	var read int
+	for _, level := range []int{litestream.SnapshotLevel, 3, 2, 1, 0} {
 		files, err := b.files(ctx, db, level, 0, ltx.TXID(1<<63))
 		if err != nil {
 			return err
-		} else if len(files) == 0 {
-			continue
 		}
-		f := files[len(files)-1]
-		rd, err := opener{b, db}.OpenLTXFile(ctx, f.level, f.min, f.max, 0, ltx.HeaderSize)
-		if err != nil {
-			return err
+		for i := len(files) - 1; i >= 0; i-- {
+			f := files[i]
+			if f.size == 0 {
+				continue // there is nothing to read in it
+			}
+			rd, err := opener{b, db}.OpenLTXFile(ctx, f.level, f.min, f.max, 0, min(f.size, ltx.HeaderSize))
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(io.Discard, rd)
+			_ = rd.Close()
+			if err != nil {
+				return err
+			}
+			read++
+			break
 		}
-		defer rd.Close()
-		return ltx.NewDecoder(rd).DecodeHeader()
+		if read > 0 && level != litestream.SnapshotLevel {
+			return nil
+		}
 	}
-	return errors.New("it has no files")
+	if read == 0 {
+		return errors.New("it has no files")
+	}
+	return nil
 }
 
 // memoryLimit returns the limit of the control group this program runs in. It
 // fails without a limit, or if the memory could be swapped to disk.
 func memoryLimit() (limit int64, err error) {
 	self, _ := os.ReadFile("/proc/self/cgroup")
-	_, group, ok := strings.Cut(strings.TrimSpace(string(self)), "0::")
-	if !ok {
+	var group string
+	for _, line := range strings.Split(string(self), "\n") {
+		if s, ok := strings.CutPrefix(line, "0::"); ok {
+			group = strings.TrimSpace(s)
+		}
+	}
+	if group == "" {
 		return 0, errors.New("no memory limit found")
 	}
 	noSwap := false

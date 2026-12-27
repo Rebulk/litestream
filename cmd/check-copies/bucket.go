@@ -51,6 +51,7 @@ func newBucket(name, region, endpoint string) (*bucket, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConnsPerHost = 64
 	transport.WriteBufferSize, transport.ReadBufferSize = 4<<10, 16<<10
+	transport.ResponseHeaderTimeout = time.Minute
 	// Built by hand: the SDK's loader would also look for a login in files.
 	cfg := aws.Config{
 		Region:     region,
@@ -85,10 +86,10 @@ func (b *bucket) explain(err error) string {
 	return s
 }
 
-var levelDir = regexp.MustCompile(`^[0-9a-f]{4}/$`)
+var levelDir = regexp.MustCompile(`^000[0-9]$`)
 
-// databases returns every folder below prefix that holds Litestream's level
-// folders, and those that seem empty are left out.
+// databases returns every folder below prefix that holds Litestream's folders,
+// which are named after the levels 0 to 9.
 func (b *bucket) databases(ctx context.Context, prefix string) (names []string, err error) {
 	var walk func(prefix string, depth int) error
 	walk = func(prefix string, depth int) error {
@@ -105,7 +106,16 @@ func (b *bucket) databases(ctx context.Context, prefix string) (names []string, 
 			}
 		}
 		for _, dir := range dirs {
-			if levelDir.MatchString(path.Base(dir) + "/") {
+			if !levelDir.MatchString(path.Base(dir)) {
+				continue
+			}
+			// A database could have such a name too, so look for a file.
+			b.lists.Add(1)
+			page, err := b.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: &dir, Delimiter: aws.String("/"), MaxKeys: aws.Int32(1)})
+			if err != nil {
+				return err
+			}
+			if len(page.Contents) > 0 {
 				names = append(names, strings.TrimSuffix(prefix, "/"))
 				return nil
 			}
