@@ -36,6 +36,13 @@ to disk. Start every command below with this:
 | `-no-integrity` | only compare pages: about 100 MB for any size |
 | `-stop-file FILE` | stop when FILE appears. Ctrl-C works too |
 
+The first run on real backups goes in this order. Go on only if a step ends
+with exit code 0 or 2 and its output looks right:
+
+1. `-login -expect 42`: the login can list and read every database.
+2. `-expect 42 -only v2/tenants/NAME` with one small database.
+3. `-expect 42`: all the others.
+
 Memory: the size of the largest database plus about 200 MB. If a database does
 not fit, its pages are compared all the same, `integrity=skipped` is shown with
 the limit it would need, and the exit code is 2.
