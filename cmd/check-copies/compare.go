@@ -37,6 +37,7 @@ type result struct {
 	x, y            ltx.TXID
 	copied          time.Time // when the copy under test was made
 	pages           int       // pages of the database at Y
+	both            int       // the size of the smaller one, if the two ways differ in size
 	compared        int
 	different       int  // pages that matter
 	free            int  // different, but unused in both databases
@@ -75,6 +76,10 @@ func check(ctx context.Context, b *bucket, db string, opt options) (res result, 
 		}
 	}
 	res = result{x: test.max, y: test.max, copied: test.created, integrity: "not-run"}
+	if test.size == 0 { // also if there is no second way
+		res.verdict, res.reason = bad, "the copy is empty"
+		return res, nil
+	}
 
 	route, reason, err := secondWay(ctx, b, db, older, test.max)
 	if err != nil {
@@ -125,9 +130,11 @@ func check(ctx context.Context, b *bucket, db string, opt options) (res result, 
 	}
 
 	// A page matters unless it is unused on both ways. Without the images only
-	// the number of unused pages is known.
+	// the number of unused pages is known. Page 1 is always in use, and a page
+	// that only one of them has means that the sizes differ.
 	for _, pgno := range diff {
-		if (unused == nil || unused[pgno]) && (unusedToo == nil || unusedToo[pgno]) {
+		maybe := pgno > 1 && int(pgno) <= res.both
+		if maybe && (unused == nil || unused[pgno]) && (unusedToo == nil || unusedToo[pgno]) {
 			res.free++
 		} else {
 			res.different++
@@ -388,6 +395,8 @@ func compare(ctx context.Context, b *bucket, db string, test *file, route []file
 		hdr := s.dec.Header()
 		if hdr.MinTXID != f.min || hdr.MaxTXID != f.max || hdr.PageSize != sources[0].dec.Header().PageSize {
 			return nil, s.bad("has a header that does not fit its name or the other files")
+		} else if f.level == litestream.SnapshotLevel && !hdr.IsSnapshot() {
+			return nil, s.bad("is not a full copy: it does not start at transaction 1")
 		}
 		s.data = make([]byte, hdr.PageSize)
 		return s, s.next()
@@ -419,6 +428,10 @@ func compare(ctx context.Context, b *bucket, db string, test *file, route []file
 		}
 	}
 	res.pages, res.imageMB = int(commit), int(int64(commit)*int64(pageSize)>>20)
+	res.both = res.pages
+	if copied != nil {
+		res.both = min(res.both, int(copied.dec.Header().Commit))
+	}
 
 	for n := 0; ; n++ {
 		if n%1024 == 0 {

@@ -17,6 +17,9 @@ import (
 
 	"github.com/pierrec/lz4/v4"
 	"github.com/superfly/ltx"
+
+	"github.com/benbjohnson/litestream"
+	filereplica "github.com/benbjohnson/litestream/file"
 )
 
 // These files are broken in ways that the library's own encoder refuses to
@@ -470,5 +473,105 @@ func TestWorse(t *testing.T) {
 		if got := worse(tt[0], tt[1]); got != tt[2] {
 			t.Errorf("worse(%d, %d) = %d, want %d", tt[0], tt[1], got, tt[2])
 		}
+	}
+}
+
+// Page 1 is always in use, and a page that only one of the two has means that
+// they differ in size: neither is "maybe unused", also without integrity_check.
+func TestReview2_NeverUnused(t *testing.T) {
+	setup := func(t *testing.T) (s *storage, newer string) {
+		b := newBackup(t)
+		b.exec(`UPDATE t SET pad = zeroblob(2000)`)
+		b.exec(`DELETE FROM t WHERE id > 250`) // leaves unused pages, the last ones too
+		b.sync()
+		b.copy()
+		b.save(1)
+		return &storage{dirs: map[string]string{"v2/a": b.dir}}, b.copy()
+	}
+	resize := func(t *testing.T, name string, by int) {
+		all, hdr := pages(t, name), header(t, name)
+		for range max(by, -by) {
+			if by > 0 {
+				hdr.Commit++
+				all[hdr.Commit] = make([]byte, hdr.PageSize)
+			} else {
+				delete(all, hdr.Commit)
+				hdr.Commit--
+			}
+		}
+		buildSyntheticLTX(t, name, hdr, all)
+	}
+	for name, damage := range map[string]func(t *testing.T, newer string){
+		"Page1": func(t *testing.T, newer string) {
+			rewrite(t, newer, func(pgno uint32, data []byte) {
+				if pgno == 1 {
+					data[60]++ // the user version, not a counter
+				}
+			})
+		},
+		"PagesPastTheEnd":      func(t *testing.T, newer string) { resize(t, newer, 2) },
+		"PagesMissingAtTheEnd": func(t *testing.T, newer string) { resize(t, newer, -2) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, newer := setup(t)
+			damage(t, newer)
+			for _, args := range [][]string{{"-no-integrity"}, nil} {
+				want := "\nDIFFERS "
+				if name == "PagesMissingAtTheEnd" && args == nil {
+					want = "\nBAD " // integrity_check misses them
+				}
+				if code, out := checkAll(t, s, args...); code != exitBad || !strings.Contains(out, want) {
+					t.Errorf("%v: exit code %d, want %q", args, code, want)
+				}
+			}
+		})
+	}
+}
+
+// A restore refuses a full copy that does not start at transaction 1.
+func TestReview2_SnapshotNonOneMinTXID(t *testing.T) {
+	misplace := func(t *testing.T, name string) {
+		all, hdr := pages(t, name), header(t, name)
+		hdr.MinTXID = 2
+		buildSyntheticLTX(t, filepath.Join(filepath.Dir(name), ltx.FormatFilename(hdr.MinTXID, hdr.MaxTXID)), hdr, all)
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("TheCopy", func(t *testing.T) {
+		b, _, newer := newPair(t)
+		x := header(t, newer).MaxTXID
+		misplace(t, newer)
+		err := litestream.NewReplicaWithClient(nil, filereplica.NewReplicaClient(b.dir)).Restore(t.Context(), litestream.RestoreOptions{
+			OutputPath: filepath.Join(t.TempDir(), "restored.db"), TXID: x, IntegrityCheck: litestream.IntegrityCheckFull,
+		})
+		if err == nil {
+			t.Fatal("test setup: a restore accepts this file")
+		}
+		requireResult(t, b, exitBad, "\nBAD ", "does not start at transaction 1")
+	})
+	t.Run("TheOlderCopy", func(t *testing.T) {
+		b, older, _ := newPair(t)
+		misplace(t, older)
+		requireResult(t, b, exitBad, "\nOLDER-BAD ", "does not start at transaction 1", "integrity=ok")
+	})
+}
+
+// A database with nothing but an empty copy is a result, not a reason to stop.
+func TestReview2_OnlyAnEmptyCopy(t *testing.T) {
+	good, _, _ := newPair(t)
+	b, _, newer := newPair(t)
+	b.remove(0, "*")
+	b.remove(litestream.SnapshotLevel, "*")
+	if err := os.WriteFile(newer, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &storage{dirs: map[string]string{"v2/a": b.dir, "v2/b": good.dir}}
+	if code, out := checkAll(t, s, "-login", "-expect", "2"); code != exitGood || !strings.Contains(out, "v2/a has only empty files\n") {
+		t.Errorf("-login: exit code %d", code)
+	}
+	code, out := checkAll(t, s, "-expect", "2", "-keep-going")
+	if code != exitBad || !strings.Contains(out, "\nBAD         v2/a ") || !strings.Contains(out, "\nSAME        v2/b ") {
+		t.Errorf("exit code %d: not reported, or the run ended", code)
 	}
 }

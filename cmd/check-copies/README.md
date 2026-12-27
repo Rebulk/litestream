@@ -69,8 +69,14 @@ Differences that do not count: pages that are unused in both databases
 (`different-unused`), and the change counters in the header
 (`different-counters`).
 
-Exit code: 0 all `SAME`; 1 something is wrong, also if the run was stopped later;
-2 nothing is wrong, but not all could be checked completely; 3 stopped.
+## Exit codes, and what to do
+
+| Code | Meaning | Do this |
+|---|---|---|
+| 0 | all `SAME` | nothing, it is done |
+| 1 | something is wrong, also if the run was stopped later | run it again with `-keep-going` to see every wrong one, and report the output to the orchestrator. Repair, delete or overwrite nothing |
+| 2 | nothing is wrong, but not all could be checked completely | read the reason on the line. `integrity=skipped`: run that database again with `MemoryMax` raised to at least the size it prints. `SAME-AT-Y`: a restore to now is right; to prove X itself, run it again after the next copy. `CANNOT-TELL`: report the reason |
+| 3 | it stopped before the end | read the line that starts with `STOPPED`: it says what is missing, such as the login, the memory limit, or a database. Correct that and run it again |
 
 **It cannot see** a fault that both ways share: the live database was already
 damaged, or a wrong change file that came after both copies.

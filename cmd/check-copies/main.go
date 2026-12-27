@@ -114,8 +114,10 @@ func run(args []string, w io.Writer) int {
 		return fail("no databases found")
 	}
 	for _, db := range dbs {
-		if err := canRead(ctx, b, db); err != nil {
+		if empty, err := canRead(ctx, b, db); err != nil {
 			return fail("%s cannot be read: %s", db, b.explain(err))
+		} else if empty {
+			fmt.Fprintf(w, "%s has only empty files\n", db)
 		}
 	}
 	fmt.Fprintf(w, "login: %d databases can be listed and read\n", len(dbs))
@@ -250,39 +252,40 @@ func report(w io.Writer, db string, r result, d time.Duration, read int64) {
 
 // canRead lists the files of a database and reads the start of a copy and of a
 // change file. What is in them does not matter here: a damaged one is for check
-// to report.
-func canRead(ctx context.Context, b *bucket, db string) error {
+// to report. It returns true if there are files, but nothing is in any of them.
+func canRead(ctx context.Context, b *bucket, db string) (empty bool, err error) {
 	var read int
 	for _, level := range []int{litestream.SnapshotLevel, 3, 2, 1, 0} {
 		files, err := b.files(ctx, db, level, 0, ltx.TXID(1<<63))
 		if err != nil {
-			return err
+			return false, err
 		}
 		for i := len(files) - 1; i >= 0; i-- {
 			f := files[i]
 			if f.size == 0 {
-				continue // there is nothing to read in it
+				empty = true // there is nothing to read in it
+				continue
 			}
 			rd, err := opener{b, db}.OpenLTXFile(ctx, f.level, f.min, f.max, 0, min(f.size, ltx.HeaderSize))
 			if err != nil {
-				return err
+				return false, err
 			}
 			_, err = io.Copy(io.Discard, rd)
 			_ = rd.Close()
 			if err != nil {
-				return err
+				return false, err
 			}
 			read++
 			break
 		}
 		if read > 0 && level != litestream.SnapshotLevel {
-			return nil
+			return false, nil
 		}
 	}
-	if read == 0 {
-		return errors.New("it has no files")
+	if read == 0 && !empty {
+		return false, errors.New("it has no files")
 	}
-	return nil
+	return read == 0, nil
 }
 
 // memoryLimit returns the limit of the control group this program runs in. It
