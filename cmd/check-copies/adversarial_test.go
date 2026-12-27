@@ -142,10 +142,10 @@ func TestAdversarial_MissingPage(t *testing.T) {
 		restoreFails(t, name)
 	}
 	t.Run("InBoth", func(t *testing.T) {
-		b, older, newer := newPair(t)
+		b, older, _ := newPair(t)
 		b.remove(0, "0000000000000003-*") // it would bring page 50 back
 		b.save(1)
-		newer = b.copy()
+		newer := b.copy()
 		drop(t, older)
 		drop(t, newer)
 		requireResult(t, b, exitBad, "\nBAD ", "has no page 50")
